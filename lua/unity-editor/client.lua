@@ -382,11 +382,13 @@ function Client:connect()
       if not reading then
         return self:_reset(read_err, true)
       end
+      local open_file_cfg = require("unity-editor.config").get().open_file
       self:_write(protocol.serialize_request("hello", {
         protocol_version = protocol.PROTOCOL_VERSION,
         token = info.token,
         client_pid = vim.uv.os_getpid(),
         servername = vim.v.servername,
+        no_focus = (type(open_file_cfg) == "table" and open_file_cfg.focus == false) or nil,
       }, self._hello))
     end)
   )

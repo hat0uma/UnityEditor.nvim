@@ -49,6 +49,7 @@ namespace NeovimEditor
 #pragma warning disable 0649
             public int protocol_version, client_pid;
             public string token, servername;
+            public bool no_focus;
 #pragma warning restore 0649
         }
 
@@ -109,11 +110,23 @@ namespace NeovimEditor
 
         public bool Notify(string method, string payload, bool latestOnly = false)
         {
+            return Notify(method, payload, latestOnly, out _, out _);
+        }
+
+        public bool Notify(string method, string payload, bool latestOnly, out int targetClientPid, out bool focusOnOpen)
+        {
+            targetClientPid = 0;
+            focusOnOpen = false;
             var message = new RpcEnvelope { type = "notification", method = method, payload = payload };
             bool sent = false;
             foreach (var client in clients.Keys.OrderByDescending(c => c.Activity))
             {
                 if (!client.Authenticated || !client.Send(message)) continue;
+                if (!sent)
+                {
+                    targetClientPid = client.ClientPid;
+                    focusOnOpen = client.FocusOnOpen;
+                }
                 sent = true;
                 if (latestOnly) break;
             }
@@ -182,6 +195,8 @@ namespace NeovimEditor
             private long lastActivity;
             public long Activity => Interlocked.Read(ref lastActivity);
             public bool Authenticated { get; private set; }
+            public int ClientPid { get; private set; }
+            public bool FocusOnOpen { get; private set; } = true;
 
             public Client(TcpClient socket, TcpRpcServer server)
             {
@@ -207,6 +222,8 @@ namespace NeovimEditor
                 if (!server.TokenMatches(data.token)) return denied;
                 if (data.protocol_version != Version.ProtocolVersion)
                     return RpcEnvelope.Error(hello.id, -32002, "Protocol version mismatch");
+                ClientPid = data.client_pid;
+                FocusOnOpen = !data.no_focus;
                 return default;
             }
 

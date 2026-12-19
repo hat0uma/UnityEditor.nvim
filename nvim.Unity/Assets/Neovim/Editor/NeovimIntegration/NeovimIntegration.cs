@@ -117,10 +117,16 @@ namespace NeovimEditor
 
         public static bool TryOpenFileInConnectedClient(string filePath, int line, int column)
         {
-            return server?.Notify("open_file", JsonUtility.ToJson(new OpenFile
+            if (server == null) return false;
+            var payload = JsonUtility.ToJson(new OpenFile
             {
                 file = System.IO.Path.GetFullPath(filePath).Replace('\\', '/'), line = line, column = column
-            }), true) == true;
+            });
+            if (!server.Notify("open_file", payload, true, out var clientPid, out var focusOnOpen))
+                return false;
+            if (focusOnOpen && clientPid > 0)
+                WindowFocus.TryFocusProcess(clientPid);
+            return true;
         }
 
         private static RpcEnvelope Dispatch(RpcEnvelope request)

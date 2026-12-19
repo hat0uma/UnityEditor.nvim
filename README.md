@@ -82,7 +82,7 @@ The settings below only affect the second case (cold launch).
 
 UnityEditor.nvim passes `-- +call cursor(line,col) -- <file>` to GUI clients and hides the console window on Windows.
 
-Neovim does not raise its window when a file is opened through `open_file`. To focus or raise the GUI window, hook the `UnityEditorFileOpened` autocmd:
+On Windows and macOS, Unity automatically brings the connected Neovim GUI (or terminal) window to the foreground when opening a file (`open_file.focus = true` by default). On Linux or custom window managers, you can also hook the `UnityEditorFileOpened` autocmd:
 
 ```lua
 vim.api.nvim_create_autocmd("User", {
@@ -140,8 +140,8 @@ Default options passed to `require("unity-editor").setup(opts)`:
   -- Automatically reinstall local Unity scripts on version mismatch (`false` warns only).
   auto_update = false,
 
-  -- Files requested by Unity open in the connected instance.
-  -- To raise/focus a GUI window on open, hook the `UnityEditorFileOpened` autocmd.
+  -- Bring the connected Neovim GUI or terminal window to the foreground on open_file (Windows/macOS).
+  -- You can also hook the `UnityEditorFileOpened` autocmd for custom window managers.
   open_file = {
     focus = true,
   },
