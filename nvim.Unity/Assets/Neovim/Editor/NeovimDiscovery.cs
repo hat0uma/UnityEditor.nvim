@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Unity.CodeEditor;
 
 namespace NeovimEditor
@@ -72,7 +73,9 @@ namespace NeovimEditor
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
                 var extensions = Environment.GetEnvironmentVariable("PATHEXT");
-                return string.IsNullOrEmpty(extensions) ? extensions.Split(Path.PathSeparator) : new string[] { ".exe" };
+                var entries = !string.IsNullOrEmpty(extensions) ? extensions.Split(Path.PathSeparator) : new string[] { ".exe" };
+                return entries.Select(ext => ext.Trim()).Where(ext => ext.Length > 0)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).DefaultIfEmpty(".exe").ToArray();
             }
             else
             {

@@ -1,99 +1,163 @@
 local M = {}
 
-local api = require("unity-editor.api")
+--- Call `require("unity-editor.api")[name]()` lazily (command arguments are not forwarded).
+--- Warns if the API is not available.
+---@param name string
+---@return fun(args: string[])
+local function api_call(name)
+  return function()
+    local api = require("unity-editor.api")
+    local fn = api[name]
+    if type(fn) ~= "function" then
+      vim.notify(string.format("[Unity] `%s` is not supported", name), vim.log.levels.WARN)
+      return
+    end
+    fn()
+  end
+end
+
+---@param name "install" | "uninstall" | "status"
+---@return fun(args: string[])
+local function installer_call(name)
+  return function(args)
+    local installer = require("unity-editor.installer")
+    if name == "install" then
+      installer.install({ force = vim.tbl_contains(args, "--force") })
+    else
+      installer[name]()
+    end
+  end
+end
+
+---@class UnityEditor.commands.SubCommand
+---@field default? string default action
+---@field actions? table<string, fun(args: string[])> actions
+---@field run? fun(args: string[]) handler when the subcommand has no actions
+---@field flags? string[] flags for completion
+
+---@type table<string, UnityEditor.commands.SubCommand>
 local commands = {
-  refresh = api.refresh,
-  generate_sln = api.generate_sln,
+  refresh = { run = api_call("refresh") },
+  generate_sln = { run = api_call("generate_sln") },
+  connect = { run = api_call("connect") },
+  disconnect = { run = api_call("disconnect") },
   playmode = {
-    [1] = "toggle",
-    enter = api.playmode_enter,
-    exit = api.playmode_exit,
-    toggle = api.playmode_toggle,
+    default = "toggle",
+    actions = {
+      toggle = api_call("playmode_toggle"),
+      enter = api_call("playmode_enter"),
+      exit = api_call("playmode_exit"),
+      pause = api_call("playmode_pause"),
+    },
   },
   autorefresh = {
-    [1] = "toggle",
-    toggle = api.autorefresh.toggle,
-    enable = api.autorefresh.enable,
-    disable = api.autorefresh.disable,
+    default = "toggle",
+    actions = {
+      toggle = function()
+        require("unity-editor.autorefresh").toggle()
+      end,
+      enable = function()
+        require("unity-editor.autorefresh").enable()
+      end,
+      disable = function()
+        require("unity-editor.autorefresh").disable()
+      end,
+    },
   },
-  logs = api.logs,
+  logs = {
+    default = "open",
+    actions = {
+      open = api_call("logs"),
+      clear = api_call("clear_logs"),
+    },
+  },
+  install = { run = installer_call("install"), flags = { "--force" } },
+  uninstall = { run = installer_call("uninstall") },
+  status = { run = installer_call("status") },
 }
+
+---@param list string[]
+---@param lead string
+---@return string[]
+local function filter(list, lead)
+  local ret = vim.tbl_filter(function(v)
+    return vim.startswith(v, lead)
+  end, list)
+  table.sort(ret)
+  return ret
+end
 
 --- get subcommand completions
 ---@param lead string
 ---@return string[]
 local function subcommand_candidates(lead)
-  ---@diagnostic disable-next-line: no-unknown
-  return vim.tbl_filter(function(v)
-    return vim.startswith(v, lead)
-  end, vim.tbl_keys(commands))
+  return filter(vim.tbl_keys(commands), lead)
 end
 
---- get action completions
+--- get action / flag completions
 ---@param subcommand_name string
 ---@param lead string
 ---@return string[]
 local function action_candidates(subcommand_name, lead)
   local subcommand = commands[subcommand_name]
-  if type(subcommand) ~= "table" then
+  if not subcommand then
     return {}
   end
+  local candidates = subcommand.actions and vim.tbl_keys(subcommand.actions) or {}
+  vim.list_extend(candidates, subcommand.flags or {})
+  return filter(candidates, lead)
+end
 
-  ---@diagnostic disable-next-line: no-unknown
-  return vim.tbl_filter(function(v)
-    return type(v) == "string" and vim.startswith(v, lead)
-  end, vim.tbl_keys(subcommand))
+--- Execute `:Unity` command
+---@param args string[]
+function M.execute(args)
+  -- If no subcommand is specified, show the list of subcommands
+  if #args == 0 then
+    vim.notify("Please specify: " .. table.concat(subcommand_candidates(""), ", "))
+    return
+  end
+
+  -- If the specified subcommand does not exist, show an error message
+  local command_name = args[1]
+  local subcommand = commands[command_name]
+  if not subcommand then
+    vim.notify("Unknown subcommand: " .. command_name, vim.log.levels.WARN)
+    return
+  end
+
+  local rest = vim.list_slice(args, 2)
+  if subcommand.run then
+    subcommand.run(rest)
+    return
+  end
+
+  local actions = subcommand.actions or {}
+  local action = rest[1] or subcommand.default
+  if not action then
+    vim.notify("Please specify: " .. table.concat(vim.tbl_keys(actions), ", "))
+    return
+  end
+
+  -- If the specified action does not exist, show an error message
+  if not actions[action] then
+    vim.notify("Unknown action: " .. action, vim.log.levels.WARN)
+    return
+  end
+
+  actions[action](vim.list_slice(rest, 2))
 end
 
 function M.setup()
   -- Create a command to manage Unity Editor
   vim.api.nvim_create_user_command("Unity", function(opts)
-    local parts = vim.split(opts.args, " ", { trimempty = true })
-
-    -- If no subcommand is specified, show the list of subcommands
-    if #parts == 0 then
-      vim.notify("Please specify: " .. table.concat(vim.tbl_keys(commands), ", "))
-      return
-    end
-
-    -- If the specified subcommand does not exist, show an error message
-    local command_name = parts[1]
-    local sub_command = commands[command_name]
-    if not sub_command then
-      vim.notify("Unknown subcommand: " .. command_name)
-      return
-    end
-
-    -- If the specified subcommand is a function, execute it
-    if type(sub_command) == "function" then
-      sub_command()
-      return
-    end
-
-    -- If no action is specified, show the list of actions
-    local action = parts[2] or sub_command[1]
-    if not action then
-      vim.notify("Please specify: " .. table.concat(vim.tbl_keys(sub_command), ", "))
-      return
-    end
-
-    -- If the specified action does not exist, show an error message
-    if not sub_command[action] then
-      vim.notify("Unknown action: " .. action)
-      return
-    end
-
-    sub_command[action]()
+    M.execute(vim.split(opts.args, "%s+", { trimempty = true }))
   end, {
     desc = "[Unity] Manage Unity Editor",
-    nargs = "?",
-    complete = function(arg_lead, cmd_line, cursor_pos)
+    nargs = "*",
+    complete = function(_, cmd_line, cursor_pos)
       -- "Unity   aa|" (| is cursor position)
-      --   - arg_lead = "aa"
-      --   - cmd_line = "Unity   aa"
-      --   - cursor_pos = 10
-      -- print(arg_lead, cmd_line, cursor_pos)
-      local parts = vim.split(cmd_line, "%s+", { trimempty = false })
+      local line = cmd_line:sub(1, cursor_pos)
+      local parts = vim.split(line, "%s+", { trimempty = false })
       if #parts == 2 then
         return subcommand_candidates(parts[2])
       elseif #parts == 3 then

@@ -88,28 +88,71 @@ function M.format(item, picker)
   return ret
 end
 
+--- Max time to wait for the logs response before giving up (ms)
+local FIND_TIMEOUT_MS = 10000
+
 ---@type snacks.picker.finder
 function M.find(opts, ctx)
   local items = {} ---@type snacks.picker.finder.Item[]
-  require("unity-editor").logs(nil, function(response)
-    for i, entry in ipairs(response.items or {}) do
-      local col = entry.column == -1 and 0 or entry.column - 1
-      items[i] = {
-        idx = i,
-        text = entry.message,
-        details = entry.details,
-        file = entry.file,
-        pos = { entry.line, col },
-        severity = entry.severity,
-      }
+  local done = false
+  local suspended = false
+  local timer ---@type uv.uv_timer_t?
+
+  -- Finish the request. Always resumes the finder, so it never hangs.
+  local function finish()
+    if done then
+      return
     end
-    ctx.async:resume()
-  end)
+    done = true
+    if timer and not timer:is_closing() then
+      timer:stop()
+      timer:close()
+    end
+    if suspended then
+      ctx.async:resume()
+    end
+  end
+
+  local api = require("unity-editor.api")
+  local client = api.get_client({})
+  if not client then
+    -- not in a Unity project / Unity is not open
+    done = true
+  else
+    local ok, started = pcall(api.logs, nil, function(response, err)
+      if not err and type(response) == "table" then
+        for i, entry in ipairs(response.items or {}) do
+          local col = (entry.column or -1) == -1 and 0 or entry.column - 1
+          items[i] = {
+            idx = i,
+            text = entry.message,
+            details = entry.details,
+            file = entry.file,
+            pos = { entry.line, col },
+            severity = entry.severity,
+          }
+        end
+      end
+      finish()
+    end)
+    if not ok or started == false then
+      done = true
+    elseif not done then
+      -- safety net: some error paths never invoke the handler
+      timer = vim.uv.new_timer()
+      if timer then
+        timer:start(FIND_TIMEOUT_MS, 0, vim.schedule_wrap(finish))
+      end
+    end
+  end
 
   --- @async
   --- @type snacks.picker.finder.async
   return function(cb)
-    ctx.async:suspend()
+    if not done then
+      suspended = true
+      ctx.async:suspend()
+    end
     for _, item in ipairs(items) do
       cb(item)
     end
@@ -143,10 +186,47 @@ M.source = {
   },
 }
 
+--- Register `unity_logs` source to snacks.picker now.
+---@return boolean registered
+local function register_source()
+  local ok, snacks = pcall(require, "snacks")
+  if not ok or type(snacks) ~= "table" or not pcall(require, "snacks.picker") then
+    return false
+  end
+  local picker = snacks.picker
+  if type(picker) ~= "table" or type(picker.sources) ~= "table" then
+    return false
+  end
+  picker.sources.unity_logs = M.source
+  return true
+end
+
+--- Register `Snacks.picker.sources.unity_logs`.
+--- Registers immediately if snacks is already loaded, otherwise when snacks.nvim is lazy-loaded.
+function M.register()
+  if package.loaded["snacks"] and register_source() then
+    return
+  end
+  vim.api.nvim_create_autocmd("User", {
+    pattern = "LazyLoad",
+    group = vim.api.nvim_create_augroup("unity-editor-snacks", { clear = true }),
+    callback = function(ev)
+      if ev.data == "snacks.nvim" then
+        register_source()
+        return true -- delete autocmd
+      end
+    end,
+  })
+end
+
 --- Show logs using snacks.picker
 ---@param opts? snacks.picker.Config|{}
 function M.open(opts)
-  Snacks.picker("unity_logs", opts)
+  if not register_source() then
+    vim.notify("snacks.nvim is not available", vim.log.levels.WARN)
+    return
+  end
+  require("snacks").picker("unity_logs", opts)
 end
 
 return M

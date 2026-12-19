@@ -84,6 +84,10 @@ namespace NeovimEditor
                 NeovimScriptEditorPrefs.Terminal = terminal;
             }
 
+            var enabled = NeovimScriptEditorPrefs.EnableServerForOtherEditors;
+            if (EditorGUILayout.Toggle("Run Neovim server with other editors", enabled) != enabled)
+                NeovimScriptEditorPrefs.EnableServerForOtherEditors = !enabled;
+
             // Solution generation settings
             EditorGUILayout.LabelField("Generate .csproj files for:");
             EditorGUI.indentLevel++;
@@ -153,25 +157,13 @@ namespace NeovimEditor
                 return false;
             }
 
-            if (line == -1)
-            {
-                line = 1;
-            }
-            if (column == -1)
-            {
-                column = 1;
-            }
+            filePath = Path.GetFullPath(filePath);
+            line = Mathf.Max(1, line);
+            column = Mathf.Max(1, column);
+            if (NeovimIntegration.TryOpenFileInConnectedClient(filePath, line, column))
+                return true;
 
-            // open file in existing neovim server or open new neovim window.
-            var neovimServer = NeovimCommand.GetExistNeovimServer();
-            if (string.IsNullOrEmpty(neovimServer))
-            {
-                NeovimCommand.OpenNewInstance(filePath, line, column);
-            }
-            else
-            {
-                NeovimCommand.OpenInExistInstance(filePath, line, column, neovimServer);
-            }
+            NeovimCommand.OpenNewInstance(filePath, line, column);
             return true;
         }
 

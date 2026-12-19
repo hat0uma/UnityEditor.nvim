@@ -1,111 +1,122 @@
-local M = {}
-M.VERSION = "0.0.1"
-
---
--- Message Format
---
--- +------------------+------------------+-------------------+
--- | Magic (4 bytes)  | Length (4 bytes) | Payload (JSON)    |
--- +------------------+------------------+-------------------+
---
--- - Magic: 0x55 0x4E 0x56 0x4D ("UNVM")
--- - Length: little-endian uint32
--- - Max Message length: 1MB
---
-
-local bit = require("bit")
-local band, bor, lshift, rshift = bit.band, bit.bor, bit.lshift, bit.rshift
-
--- Protocol constants
-local MAGIC = string.char(0x55, 0x4E, 0x56, 0x4D) -- "UNVM"
-M.HEADER_SIZE = 8
-M.MAX_MESSAGE_SIZE = 1024 * 1024 -- 1MB
-
---- Pack a 32-bit unsigned integer as little-endian bytes
----@param n integer
----@return string bytes 4 bytes in little-endian order
-local function pack_uint32_le(n)
-  return string.char(band(n, 0xFF), band(rshift(n, 8), 0xFF), band(rshift(n, 16), 0xFF), band(rshift(n, 24), 0xFF))
-end
-
---- Unpack a 32-bit unsigned integer from little-endian bytes
----@param s string 4 bytes in little-endian order
----@param offset? integer starting position (1-based, default 1)
----@return integer n
-local function unpack_uint32_le(s, offset)
-  offset = offset or 1
-  local b0, b1, b2, b3 = s:byte(offset, offset + 3)
-  return bor(b0, lshift(b1, 8), lshift(b2, 16), lshift(b3, 24))
-end
-
----@class UnityEditor.RequestMessage
----@field id integer
----@field version string
----@field method string
----@field parameters string JSON string for method-specific parameters
-
----@class UnityEditor.ResponseMessage
----@field id integer
----@field version string
----@field status UnityEditor.ResponseMessage.Status
----@field result string
-
---- @enum UnityEditor.ResponseMessage.Status
-M.Status = {
-  OK = 0,
-  ERROR = -1,
+local M = {
+  PROTOCOL_VERSION = 2,
+  PACKAGE_VERSION = "0.2.0",
+  MAGIC = "UNVM",
+  HEADER_SIZE = 8,
+  MAX_MESSAGE_SIZE = 4 * 1024 * 1024,
 }
 
---- Serialize a request message with binary header.
----@param method string The method to call.
----@param parameters table|nil The parameters to pass to the method (will be JSON-encoded).
----@param id integer The request id.
----@return string message The serialized request message with header.
-function M.serialize_request(method, parameters, id)
-  local json_data = vim.json.encode({
-    id = id,
-    version = M.VERSION,
-    method = method,
-    parameters = vim.json.encode(parameters or {}),
-  })
-  local header = MAGIC .. pack_uint32_le(#json_data)
-  return header .. json_data
+---@param envelope table
+---@return string
+function M.encode_frame(envelope)
+  local body = vim.json.encode(envelope)
+  local n = #body
+  assert(n <= M.MAX_MESSAGE_SIZE, "Message too large")
+  return M.MAGIC
+    .. string.char(n % 256, math.floor(n / 256) % 256, math.floor(n / 65536) % 256, math.floor(n / 16777216))
+    .. body
 end
 
---- Deserialize the message header.
----@param data string The header data (8 bytes).
----@return integer? length The payload length, or nil on error.
----@return string? err The error message if failed.
-function M.deserialize_header(data)
-  if #data < M.HEADER_SIZE then
-    return nil, "Header too short"
-  end
-  local magic = data:sub(1, 4)
-  if magic ~= MAGIC then
-    return nil, "Invalid magic number"
-  end
-  local length = unpack_uint32_le(data, 5)
-  if length > M.MAX_MESSAGE_SIZE then
-    return nil, "Message too large"
-  end
-  return length
+-- JsonUtility expects a JSON object even for parameterless methods.
+local function encode_params(params)
+  return vim.json.encode(params and next(params) and params or vim.empty_dict())
 end
 
---- Deserialize a response message.
----@param data string The serialized response message.
----@return UnityEditor.ResponseMessage The deserialized response message.
-function M.deserialize_response(data)
-  local response = vim.json.decode(data)
+function M.serialize_request(method, params, id)
+  return M.encode_frame({ type = "request", method = method, id = id, payload = encode_params(params) })
+end
 
-  vim.validate({
-    response = { response, "table" },
-    ["response.version"] = { response.version, "string" },
-    ["response.status"] = { response.status, "number" },
-    ["response.result"] = { response.result, "string" },
-    ["response.id"] = { response.id, "number" },
-  })
+function M.serialize_notification(method, params)
+  return M.encode_frame({ type = "notification", method = method, payload = encode_params(params) })
+end
 
-  return response
+---@return integer?, string?
+function M.deserialize_header(header)
+  if #header ~= M.HEADER_SIZE or header:sub(1, 4) ~= M.MAGIC then
+    return nil, "Invalid UNVM header"
+  end
+  local a, b, c, d = header:byte(5, 8)
+  local n = a + 256 * (b + 256 * (c + 256 * d))
+  if n == 0 or n > M.MAX_MESSAGE_SIZE then
+    return nil, "Invalid frame length"
+  end
+  return n
+end
+
+---@return table?, string?
+function M.deserialize_envelope(body)
+  local ok, msg = pcall(vim.json.decode, body)
+  if not ok or type(msg) ~= "table" then
+    return nil, "Invalid envelope"
+  end
+  if msg.type == "response" then
+    if type(msg.ok) ~= "boolean" then
+      return nil, "Missing response status"
+    end
+  elseif msg.type == "notification" or msg.type == "request" then
+    if type(msg.method) ~= "string" then
+      return nil, "Missing method"
+    end
+  else
+    return nil, "Unknown envelope type"
+  end
+  if msg.type ~= "notification" and type(msg.id) ~= "number" then
+    return nil, "Invalid request id"
+  end
+  msg.data = nil
+  if msg.payload ~= nil and msg.payload ~= "" and msg.payload ~= vim.NIL then
+    if type(msg.payload) ~= "string" then
+      return nil, "Invalid payload"
+    end
+    local valid, data = pcall(vim.json.decode, msg.payload)
+    if not valid then
+      return nil, "Invalid payload JSON"
+    end
+    msg.data = data
+  end
+  return msg
+end
+
+---@class UnityEditor.FrameDecoder
+local FrameDecoder = {}
+FrameDecoder.__index = FrameDecoder
+M.FrameDecoder = FrameDecoder
+
+function FrameDecoder.new()
+  return setmetatable({ parts = {}, remaining = M.HEADER_SIZE, header = true }, FrameDecoder)
+end
+
+---Accumulate fragments and concatenate only once per complete header or body.
+---@param chunk string
+---@return table[]?, string?
+function FrameDecoder:push(chunk)
+  local messages, pos = {}, 1
+  while pos <= #chunk do
+    local count = math.min(self.remaining, #chunk - pos + 1)
+    self.parts[#self.parts + 1] = chunk:sub(pos, pos + count - 1)
+    pos = pos + count
+    self.remaining = self.remaining - count
+    if self.remaining == 0 then
+      local bytes = table.concat(self.parts)
+      self.parts = {}
+      if self.header then
+        local length, err = M.deserialize_header(bytes)
+        if not length then
+          return nil, err
+        end
+        self.remaining = length
+      else
+        local msg, err = M.deserialize_envelope(bytes)
+        if not msg then
+          return nil, err
+        end
+        messages[#messages + 1] = msg
+        self.remaining = M.HEADER_SIZE
+      end
+      self.header = not self.header
+    end
+  end
+  return messages
 end
 
 return M

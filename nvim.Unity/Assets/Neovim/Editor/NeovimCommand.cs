@@ -1,168 +1,79 @@
+using System;
 using System.Collections.Generic;
-using System.IO;
+using System.Diagnostics;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using Unity.CodeEditor;
-using Process = System.Diagnostics.Process;
-using ProcessWindowStyle = System.Diagnostics.ProcessWindowStyle;
-using ProcessStartInfo = System.Diagnostics.ProcessStartInfo;
 
 namespace NeovimEditor
 {
     public class NeovimCommand
     {
-        /// <summary>
-        /// Get the existing Neovim server.
-        /// </summary>
-        public static string GetExistNeovimServer()
-        {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                var neovimServer = Directory.EnumerateFiles(@"\\.\pipe\").FirstOrDefault(p => Regex.IsMatch(p, @"\\\\.\\pipe\\nvim\.\d+\.\d+"));
-                return neovimServer;
-            }
-            else
-            {
-                // find the Neovim server socket.
-                // pattens are:
-                //  - ${XDG_RUNTIME_DIR}/nvim.{pid}.<number>
-                //  - /tmp/nvim.${USER}/<RANDOM>/nvim.{pid}.<number>
-                var xdgRuntimeDir = System.Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
-                if (!string.IsNullOrEmpty(xdgRuntimeDir))
-                {
-                    var neovimServer = Directory.EnumerateFiles(xdgRuntimeDir).FirstOrDefault(p => Regex.IsMatch(p, @"nvim\.\d+\.\d+"));
-                    return neovimServer;
-                }
-                else
-                {
-                    var userName = System.Environment.UserName;
-                    var neovimServer = Directory.EnumerateFiles($"/tmp/nvim.{userName}", "*", SearchOption.AllDirectories).FirstOrDefault();
-                    return neovimServer;
-                }
-            }
-        }
-
-
-        /// <summary>
-        /// Open the file in the existing Neovim.
-        /// </summary>
-        public static Process OpenInExistInstance(string filePath, int line, int column, string serverPath)
-        {
-            var process = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = CodeEditor.CurrentEditorInstallation,
-                    UseShellExecute = true,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                    Arguments = ShellJoin(new string[]{
-                        "-u",
-                        "NONE",
-                        "--headless",
-                        "--server",
-                        serverPath,
-                        "--remote-send",
-                        $"<ESC>:e {filePath}<CR>:call cursor({line},{column})<CR>"
-                    }),
-                }
-            };
-            process.Start();
-            return process;
-        }
-
-        /// <summary>
-        /// Open the file in the new Neovim window.
-        /// </summary>
         public static Process OpenNewInstance(string filePath, int line, int column)
         {
-            // construct arguments for new neovim window.
-            var terminalSpecified = !string.IsNullOrEmpty(NeovimScriptEditorPrefs.Terminal);
-            var command = new List<string>();
-            if (terminalSpecified)
-            {
-                command.AddRange(NeovimScriptEditorPrefs.Terminal.Split(' '));
-            }
-            command.Add(CodeEditor.CurrentEditorPath);
-            command.Add("-c");
-            command.Add($"e {filePath}");
-            command.Add("-c");
-            command.Add($"call cursor({line},{column})");
-
-            var startInfo = new ProcessStartInfo();
-            startInfo.FileName = command[0];
-            startInfo.UseShellExecute = true;
-            startInfo.Arguments = ShellJoin(command.Skip(1));
-            if (terminalSpecified)
-            {
-                // When the terminal is specified, both the command window and the terminal window are displayed, so hide the command window.
-                startInfo.CreateNoWindow = true;
-                startInfo.WindowStyle = ProcessWindowStyle.Hidden;
-            }
-            else
-            {
-                startInfo.CreateNoWindow = false;
-                startInfo.WindowStyle = ProcessWindowStyle.Normal;
-            }
-
-            var process = new Process { StartInfo = startInfo };
-            process.Start();
-            return process;
+            var args = SplitTerminal(NeovimScriptEditorPrefs.Terminal);
+            var info = new ProcessStartInfo { UseShellExecute = false, CreateNoWindow = args.Count > 0 };
+            args.Add(CodeEditor.CurrentEditorPath);
+            info.FileName = args[0];
+            args.RemoveAt(0);
+            args.Add($"+call cursor({Math.Max(1, line)},{Math.Max(1, column)})");
+            args.Add("--");
+            args.Add(filePath);
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP2_1_OR_GREATER
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+#else
+            info.Arguments = string.Join(" ", args.Select(QuoteArgument));
+#endif
+            return Process.Start(info);
         }
 
-        /// <summary>
-        /// Join arguments for shell command.
-        /// </summary>
-        /// <param name="arguments">arguments</param>
-        private static string ShellJoin(IEnumerable<string> arguments)
+        private static List<string> SplitTerminal(string command)
         {
-            StringBuilder joined = new StringBuilder();
-            foreach (var arg in arguments)
+            var args = new List<string>();
+            var word = new StringBuilder();
+            char quote = '\0';
+            bool started = false;
+            foreach (var c in command ?? "")
             {
-                if (joined.Length > 0)
-                    joined.Append(' ');
-
-                joined.Append(ShellQuote(arg));
+                if (quote != '\0')
+                {
+                    if (c == quote) quote = '\0';
+                    else word.Append(c);
+                }
+                else if (char.IsWhiteSpace(c))
+                {
+                    if (started) args.Add(word.ToString());
+                    word.Clear();
+                    started = false;
+                    continue;
+                }
+                else if (c == '"' || c == '\'') quote = c;
+                else word.Append(c);
+                started = true;
             }
-
-            return joined.ToString();
+            if (quote != '\0') throw new FormatException("Unclosed quote in terminal command.");
+            if (started) args.Add(word.ToString());
+            return args;
         }
 
-        /// <summary>
-        /// Characters that need to be quoted.
-        /// </summary>
-        private static readonly char[] QuoteChars = new[] { ' ', '\t', '\n', '\r', '"' };
-
-        /// <summary>
-        /// Quote argument for shell command.
-        /// </summary>
-        private static string ShellQuote(string argument)
+        // Double backslashes before embedded quotes and before the closing quote.
+        private static string QuoteArgument(string arg)
         {
-            if (string.IsNullOrEmpty(argument) || argument.IndexOfAny(QuoteChars) == -1)
+            var result = new StringBuilder("\"");
+            int slashes = 0;
+            foreach (var c in arg)
             {
-                return argument;
-            }
-
-            var quoted = new StringBuilder();
-            quoted.Append('"');
-            foreach (var c in argument)
-            {
-                if (c == '"')
+                if (c == '\\')
                 {
-                    quoted.Append("\\\"");
+                    slashes++;
+                    continue;
                 }
-                else
-                {
-                    quoted.Append(c);
-                }
+                result.Append('\\', c == '"' ? slashes * 2 + 1 : slashes);
+                result.Append(c);
+                slashes = 0;
             }
-            quoted.Append('"');
-
-            return quoted.ToString();
+            return result.Append('\\', slashes * 2).Append('"').ToString();
         }
-
-
     }
 }
