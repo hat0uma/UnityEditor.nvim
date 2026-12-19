@@ -11,11 +11,13 @@ namespace NeovimEditor
     {
         public static Process OpenNewInstance(string filePath, int line, int column)
         {
-            var args = SplitTerminal(NeovimScriptEditorPrefs.Terminal);
-            var info = new ProcessStartInfo { UseShellExecute = false, CreateNoWindow = args.Count > 0 };
+            var isGui = NeovimScriptEditor.IsGuiNeovimInstallation(CodeEditor.CurrentEditorPath);
+            var args = isGui ? new List<string>() : SplitTerminal(NeovimScriptEditorPrefs.Terminal);
+            var info = new ProcessStartInfo { UseShellExecute = false, CreateNoWindow = args.Count > 0 || isGui };
             args.Add(CodeEditor.CurrentEditorPath);
             info.FileName = args[0];
             args.RemoveAt(0);
+            if (isGui) args.Add("--");
             args.Add($"+call cursor({Math.Max(1, line)},{Math.Max(1, column)})");
             args.Add("--");
             args.Add(filePath);

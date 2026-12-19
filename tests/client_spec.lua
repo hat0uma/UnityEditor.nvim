@@ -1,5 +1,6 @@
 local Client = require("unity-editor.client")
 local api = require("unity-editor.api")
+local log = require("unity-editor.log")
 local protocol = require("unity-editor.protocol")
 local join = vim.fs.joinpath
 local pid = vim.uv.os_getpid()
@@ -21,6 +22,8 @@ local function response(id, data, err)
 end
 
 describe("TCP Unity client", function()
+  local original_info = log.info
+  local compiling
   local root, original, server, peer, client, requests, info
   local function publish()
     vim.fn.writefile({ vim.json.encode(info) }, join(root, "instances", "unity-" .. pid .. ".json"))
@@ -45,7 +48,9 @@ describe("TCP Unity client", function()
             if msg.data.token ~= token then
               socket:write(response(msg.id, nil, "Unauthorized"))
             else
-              socket:write(response(msg.id, { package_version = "0.2.0", unity_version = "6000", is_compiling = true }))
+              socket:write(
+                response(msg.id, { package_version = "0.2.0", unity_version = "6000", is_compiling = compiling })
+              )
             end
           elseif msg.method == "get_logs" then
             socket:write(response(msg.id, nil, "Logs unavailable"))
@@ -68,12 +73,14 @@ describe("TCP Unity client", function()
     vim.fn.mkdir(join(root, "Library"), "p")
     vim.fn.mkdir(join(root, "instances"), "p")
     vim.fn.writefile({ vim.json.encode({ process_id = pid }) }, join(root, "Library", "EditorInstance.json"))
+    compiling = true
     requests = {}
     info = { pid = pid, protocol_version = 2, package_version = "0.2.0", project_dir = root, token = token }
     client = Client:new(root)
     start()
   end)
   after_each(function()
+    log.info = original_info
     api.disconnect(root)
     client:disconnect()
     stop()
@@ -105,10 +112,129 @@ describe("TCP Unity client", function()
     wait(function()
       return failure ~= nil
     end)
+    assert.is_false(client._refreshing)
+    assert.is_nil(client._refresh_timer)
     assert.equals("Unauthorized", failure)
     assert.equals(1, #requests)
     assert.is_false(client:is_connected())
   end)
+  local idle = protocol.serialize_notification("state_changed", { is_compiling = false })
+  local completed = protocol.serialize_notification("refresh_completed", { ok = true })
+
+  local function begin_refresh()
+    connect()
+    peer:write(idle)
+    wait(function()
+      return not client:get_state().is_compiling
+    end)
+    client:request("refresh", {})
+    wait(function()
+      return #requests == 2
+    end)
+    assert.equals("refresh", requests[2].method)
+  end
+
+  it("coalesces repeated saves and only logs the final completion", function()
+    begin_refresh()
+    local logs, results = {}, {}
+    log.info = function(message)
+      table.insert(logs, message)
+    end
+    for _ = 1, 3 do
+      client:request("refresh", {}, function(data, err)
+        table.insert(results, err or data)
+      end)
+    end
+    wait(function()
+      return #results == 3
+    end)
+    for _, result in ipairs(results) do
+      assert.same({ accepted = true, coalesced = true }, result)
+    end
+    assert.equals(2, #requests)
+    peer:write(response(requests[2].id, { accepted = true }) .. completed)
+    wait(function()
+      return #requests >= 3
+    end)
+    assert.equals("refresh", requests[3].method)
+    assert.equals(0, #logs)
+    peer:write(response(requests[3].id, { accepted = true }) .. completed)
+    wait(function()
+      return #logs > 0
+    end)
+    assert.equals(1, #logs)
+    assert.equals(3, #requests)
+    assert.is_nil(client._refresh_timer)
+  end)
+
+  it("defers saves across a reload that interrupts the refresh acknowledgement", function()
+    begin_refresh()
+    stop()
+    vim.fn.delete(join(root, "instances", "unity-" .. pid .. ".json"))
+    wait(function()
+      return not client:is_connected()
+    end)
+    local result
+    client:request("refresh", {}, function(data, err)
+      result = err or data
+    end)
+    wait(function()
+      return result ~= nil
+    end)
+    assert.same({ accepted = true, coalesced = true }, result)
+    assert.is_true(client._refreshing)
+    start()
+    wait(function()
+      return client:is_connected()
+    end)
+    assert.equals(3, #requests)
+    peer:write(idle .. completed)
+    wait(function()
+      return #requests >= 4
+    end)
+    assert.equals("refresh", requests[4].method)
+    peer:write(response(requests[4].id, { accepted = true }) .. completed)
+    wait(function()
+      return not client._refreshing
+    end)
+    assert.equals(4, #requests)
+  end)
+
+  it("flushes saves when an unrelated compile ends", function()
+    connect()
+    client:request("refresh", {})
+    assert.is_true(client._pending_refresh)
+    peer:write(idle)
+    wait(function()
+      return #requests == 2
+    end)
+    assert.equals("refresh", requests[2].method)
+    peer:write(response(requests[2].id, { accepted = true }) .. completed)
+    wait(function()
+      return not client._refreshing
+    end)
+  end)
+  it("flushes a pending save when the reconnect handshake reports idle", function()
+    connect()
+    client:request("refresh", {})
+    stop()
+    wait(function()
+      return not client:is_connected()
+    end)
+    compiling = false
+    start()
+    wait(function()
+      return #requests >= 3
+    end)
+    assert.equals("hello", requests[2].method)
+    assert.equals("refresh", requests[3].method)
+    peer:write(response(requests[3].id, { accepted = true }) .. completed)
+    wait(function()
+      return not client._refreshing
+    end)
+    assert.is_false(client._pending_refresh)
+  end)
+
   it("matches concurrent requests answered in reverse order", function()
     local results = {}
     for i = 1, 2 do

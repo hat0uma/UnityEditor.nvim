@@ -16,6 +16,17 @@ namespace NeovimEditor
         // Persist both queued and started work. Give the response a frame to leave before reload.
         private void Schedule(string key)
         {
+            if (key == RefreshKey)
+            {
+                int phase = SessionState.GetInt(key, 0);
+                if (phase == 1 || phase == 3) return;
+                if (phase == 2 && (EditorApplication.isCompiling || EditorApplication.isUpdating))
+                {
+                    // Run one more refresh before notifying clients.
+                    SessionState.SetInt(key, 3);
+                    return;
+                }
+            }
             SessionState.SetInt(key, 1);
             if (key == RefreshKey) refreshDeadline = 0;
             else solutionDeadline = 0;
@@ -31,8 +42,9 @@ namespace NeovimEditor
         {
             int phase = SessionState.GetInt(key, 0);
             if (phase == 0 || EditorApplication.isCompiling || EditorApplication.isUpdating) return;
-            if (phase == 1)
+            if (phase == 1 || phase == 3)
             {
+                deadline = 0;
                 SessionState.SetInt(key, 2);
                 try
                 {

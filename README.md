@@ -58,9 +58,53 @@ https://github.com/hat0uma/UnityEditor.nvim.git?path=nvim.Unity/Assets/Neovim
 
 ### 3. External Script Editor (Optional)
 
-To open scripts from Unity in Neovim and use built-in `.sln`/`.csproj` generation, select **Neovim** under `Edit > Preferences > External Tools > External Script Editor`.
+To open scripts from Unity in Neovim and use built-in `.sln`/`.csproj` generation, select your Neovim executable under `Edit > Preferences > External Tools > External Script Editor`. See [Opening Scripts from Unity](#opening-scripts-from-unity) for GUI and terminal setup.
 
 > The RPC server also runs while another External Script Editor is selected by default (`Run Neovim server with other editors` in Unity Preferences).
+
+## Opening Scripts from Unity
+
+### How it works
+
+Double-clicking a script or a Console error in Unity is handled in one of two ways:
+
+| Situation | What happens |
+| --- | --- |
+| A Neovim instance is connected to the project (`auto_connect = true`) | Unity pushes `open_file` over the existing connection. The file opens in that instance at the requested line and column, and the `UnityEditorFileOpened` autocmd fires. No new process is spawned, and this works the same for GUI and terminal Neovim. |
+| No Neovim instance is connected | Unity launches a new instance using `External Script Editor`, wrapped in `Terminal command` if one is set. |
+
+The settings below only affect the second case (cold launch).
+
+### GUI Neovim (Neovide, nvim-qt, Goneovim)
+
+1. In `Edit > Preferences > External Tools > External Script Editor`, select `Neovide`, `Neovim-Qt`, or `Goneovim`. They are discovered automatically from `PATH`; otherwise pick the executable with `Browse...`.
+2. **Leave `Terminal command` empty.** Do not put `neovide` (or any GUI client) in `Terminal command`.
+
+UnityEditor.nvim passes `-- +call cursor(line,col) -- <file>` to GUI clients and hides the console window on Windows.
+
+Neovim does not raise its window when a file is opened through `open_file`. To focus or raise the GUI window, hook the `UnityEditorFileOpened` autocmd:
+
+```lua
+vim.api.nvim_create_autocmd("User", {
+  pattern = "UnityEditorFileOpened",
+  callback = function(ev)
+    -- ev.data contains { file, line, column, project_dir }
+    -- e.g. call your GUI client's or window manager's "focus window" command here
+  end,
+})
+```
+
+### Terminal Neovim (nvim)
+
+1. In `External Script Editor`, select `Neovim`.
+2. Set `Terminal command` so cold launches open inside your terminal emulator. The Neovim command line is appended to it.
+
+| Terminal | `Terminal command` |
+| --- | --- |
+| Windows Terminal | `wt.exe -d .` (or `wt.exe --`) |
+| WezTerm | `wezterm start --` |
+| Alacritty | `alacritty -e` |
+| Kitty | `kitty --` |
 
 ## Commands
 
@@ -96,6 +140,8 @@ Default options passed to `require("unity-editor").setup(opts)`:
   -- Automatically reinstall local Unity scripts on version mismatch (`false` warns only).
   auto_update = false,
 
+  -- Files requested by Unity open in the connected instance.
+  -- To raise/focus a GUI window on open, hook the `UnityEditorFileOpened` autocmd.
   open_file = {
     focus = true,
   },

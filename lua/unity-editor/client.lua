@@ -7,6 +7,9 @@ local protocol = require("unity-editor.protocol")
 ---@field _socket? uv.uv_tcp_t
 ---@field _retry? uv.uv_timer_t
 ---@field _deadline? uv.uv_timer_t
+---@field _refreshing boolean
+---@field _pending_refresh boolean
+---@field _refresh_timer? uv.uv_timer_t
 ---@field _pending table<integer,table>
 ---@field _state table
 local Client = {}
@@ -19,10 +22,16 @@ end
 ---@param project_dir string
 ---@return UnityEditor.Client
 function Client:new(project_dir)
-  return setmetatable(
-    { _project_dir = project_dir, _pending = {}, _queue = {}, _state = idle(), _id = 0, _attempt = 0 },
-    self
-  )
+  return setmetatable({
+    _project_dir = project_dir,
+    _pending = {},
+    _queue = {},
+    _state = idle(),
+    _id = 0,
+    _attempt = 0,
+    _refreshing = false,
+    _pending_refresh = false,
+  }, self)
 end
 
 function Client:get_state()
@@ -46,6 +55,26 @@ local function close(handle)
   end
 end
 
+function Client:_clear_refresh()
+  close(self._refresh_timer)
+  self._refresh_timer = nil
+  self._refreshing = false
+  self._pending_refresh = false
+end
+
+function Client:_flush_refresh()
+  if
+    self._pending_refresh
+    and self:is_connected()
+    and not self._refreshing
+    and not self._state.is_compiling
+    and not self._state.is_updating
+  then
+    self._pending_refresh = false
+    self:request("refresh", {})
+  end
+end
+
 function Client:_finish(id, data, err)
   local item = self._pending[id]
   if not item then
@@ -53,6 +82,9 @@ function Client:_finish(id, data, err)
   end
   self._pending[id] = nil
   close(item.timer)
+  if err and item.method == "refresh" and item.refresh_timer == self._refresh_timer then
+    self:_clear_refresh()
+  end
   self:_emit("RequestFinished", { method = item.method })
   vim.schedule(function()
     item.callback(data, err)
@@ -65,14 +97,23 @@ function Client:_reset(err, retry)
   close(self._retry)
   self._socket, self._deadline, self._retry = nil, nil, nil
   self._queue = {}
-  for id in pairs(self._pending) do
-    self:_finish(id, nil, err)
+  local reconnect = retry and self._attempt < 20 and discovery.is_project_open(self._project_dir)
+  if not reconnect then
+    self:_clear_refresh()
+  end
+  for id, item in pairs(self._pending) do
+    -- A domain reload can close the socket before the refresh acknowledgement arrives.
+    if reconnect and item.method == "refresh" and not item.frame then
+      self:_finish(id, { accepted = true })
+    else
+      self:_finish(id, nil, err)
+    end
   end
   if self:is_connected() then
     self:_emit("Disconnected", { reason = err })
   end
   self._state = idle()
-  if retry and self._attempt < 20 and discovery.is_project_open(self._project_dir) then
+  if reconnect then
     local delay = math.min(300 * 2 ^ self._attempt, 3000)
     self._attempt = self._attempt + 1
     local timer
@@ -83,6 +124,8 @@ function Client:_reset(err, retry)
       self._retry = nil
       if discovery.is_project_open(self._project_dir) then
         self:connect()
+      else
+        self:_clear_refresh()
       end
     end, delay)
     self._retry = timer
@@ -94,7 +137,7 @@ function Client:disconnect()
   self._attempt = 0
 end
 
-function Client:_write(frame)
+function Client:_write(frame, id)
   local socket = self._socket
   local ok, err = socket:write(
     frame,
@@ -105,6 +148,9 @@ function Client:_write(frame)
     end)
   )
   if not ok then
+    if id then
+      self:_finish(id, nil, err)
+    end
     self:_reset(err, true)
   end
 end
@@ -120,9 +166,35 @@ end
 ---@param callback? fun(data?:any,err?:string)
 ---@param opts? {timeout_ms?:integer}
 function Client:request(method, params, callback, opts)
+  if method == "refresh" then
+    if
+      self._refreshing
+      or self._state.is_compiling
+      or self._state.is_updating
+      or self._retry
+      or (self._socket and self._attempt > 0)
+    then
+      self._pending_refresh = true
+      if callback then
+        vim.schedule(function()
+          callback({ accepted = true, coalesced = true }, nil)
+        end)
+      end
+      return
+    end
+    self._refreshing = true
+    local timer
+    timer = vim.defer_fn(function()
+      if self._refresh_timer == timer then
+        self:_clear_refresh()
+      end
+    end, 60000)
+    self._refresh_timer = timer
+  end
   self._id = self._id + 1
   local id = self._id
-  local item = { method = method, callback = callback or report }
+  local item =
+    { method = method, callback = callback or report, refresh_timer = method == "refresh" and self._refresh_timer }
   self._pending[id] = item
   self:_emit("RequestStarted", { method = method })
   local ok, frame = pcall(protocol.serialize_request, method, params, id)
@@ -133,7 +205,7 @@ function Client:request(method, params, callback, opts)
     self:_finish(id, nil, "Request timeout: " .. method)
   end, (opts and opts.timeout_ms) or 10000)
   if self:is_connected() then
-    self:_write(frame)
+    self:_write(frame, id)
   else
     item.frame = frame
     self._queue[#self._queue + 1] = id
@@ -172,7 +244,13 @@ function Client:_notify(method, data)
   elseif method == "state_changed" then
     self:_update(data)
     self:_emit("StateChanged", data)
+    self:_flush_refresh()
   elseif method == "refresh_completed" then
+    local pending = self._pending_refresh
+    self:_clear_refresh()
+    if pending then
+      return self:request("refresh", {})
+    end
     local write = data.ok and log.info or log.warn
     write("Unity refresh completed (%s errors, %s warnings)", data.error_count or 0, data.warning_count or 0)
     self:_emit("RefreshCompleted", data)
@@ -225,10 +303,11 @@ function Client:_receive(msg)
   for _, id in ipairs(queue) do
     local item = self._pending[id]
     if item then
-      self:_write(item.frame)
+      self:_write(item.frame, id)
       item.frame = nil
     end
   end
+  self:_flush_refresh()
   local version = self._state.package_version
   if version and version ~= protocol.PACKAGE_VERSION then
     if require("unity-editor.config").get().auto_update then

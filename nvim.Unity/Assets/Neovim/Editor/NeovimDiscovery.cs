@@ -51,16 +51,22 @@ namespace NeovimEditor
                 return;
             }
 
+            var comparer = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var seen = new HashSet<string>(comparer);
+            var executables = new[] { "nvim", "neovide", "nvim-qt", "goneovim" };
             foreach (var dir in path.Split(Path.PathSeparator))
             {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                foreach (var executable in executables)
                 foreach (var ext in extensions)
                 {
-                    var fullPath = Path.Combine(dir, "nvim" + ext);
-                    if (File.Exists(fullPath))
+                    var fullPath = Path.Combine(dir.Trim('"'), executable + ext);
+                    if (File.Exists(fullPath) && seen.Add(Path.GetFullPath(fullPath)))
                     {
                         m_Installations.Add(new CodeEditor.Installation
                         {
-                            Name = $"Neovim ({fullPath})",
+                            Name = $"{NeovimScriptEditor.InstallationName(fullPath)} ({fullPath})",
                             Path = fullPath
                         });
                     }
