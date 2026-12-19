@@ -17,63 +17,86 @@ namespace NeovimEditor
     /// </summary>
     public class NeovimDiscovery : IDiscovery
     {
-        /// <summary>
-        /// Found Neovim installations.
-        /// </summary>
-        List<CodeEditor.Installation> m_Installations;
+        CodeEditor.Installation[] m_Installations;
+        readonly System.Diagnostics.Stopwatch m_Age = new System.Diagnostics.Stopwatch();
 
-        /// <summary>
-        /// Callback for the IExternalCodeEditor to get all Neovim installations.
-        /// </summary>
-        /// <returns></returns>
         public CodeEditor.Installation[] PathCallback()
         {
-            if (m_Installations == null)
+            // Unity can query this repeatedly while drawing Preferences.
+            if (m_Installations == null || m_Age.Elapsed >= TimeSpan.FromSeconds(5))
             {
-                m_Installations = new List<CodeEditor.Installation>();
-                FindInstallationPaths();
+                m_Installations = FindInstallationPaths().ToArray();
+                m_Age.Restart();
             }
-
-            return m_Installations.ToArray();
+            return (CodeEditor.Installation[])m_Installations.Clone();
         }
 
-
-        /// <summary>
-        /// Find Neovim installations.
-        /// </summary>
-        void FindInstallationPaths()
+        IEnumerable<CodeEditor.Installation> FindInstallationPaths()
         {
-            // get neovim from PATH environment.
-            var path = Environment.GetEnvironmentVariable("PATH");
+            var windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            var seen = new HashSet<string>(windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             var extensions = PathExtensions();
-            if (string.IsNullOrEmpty(path))
-            {
-                return;
-            }
-
-            var comparer = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-                ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            var seen = new HashSet<string>(comparer);
             var executables = new[] { "nvim", "neovide", "nvim-qt", "goneovim", "vima" };
-            foreach (var dir in path.Split(Path.PathSeparator))
+
+            var candidates = SearchDirectories(windows).Distinct(seen.Comparer)
+                .SelectMany(dir => executables.SelectMany(exe => extensions.Select(ext => ExistingPath(dir, exe + ext))));
+            if (windows)
             {
-                if (string.IsNullOrWhiteSpace(dir)) continue;
-                foreach (var executable in executables)
-                foreach (var ext in extensions)
+                var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(local))
                 {
-                    var fullPath = Path.Combine(dir.Trim('"'), executable + ext);
-                    if (File.Exists(fullPath) && seen.Add(Path.GetFullPath(fullPath)))
-                    {
-                        m_Installations.Add(new CodeEditor.Installation
-                        {
-                            Name = $"{NeovimScriptEditor.InstallationName(fullPath)} ({fullPath})",
-                            Path = fullPath
-                        });
-                    }
+                    var root = Path.Combine(local, "Programs", "Vima");
+                    candidates = candidates.Concat(new[] {
+                        ExistingPath(root, @"bin\vima.exe"), ExistingPath(root, "Vima.exe")
+                    });
                 }
             }
+
+            foreach (var fullPath in candidates)
+            {
+                if (fullPath == null || !seen.Add(fullPath)) continue;
+                yield return new CodeEditor.Installation
+                {
+                    Name = $"{NeovimScriptEditor.InstallationName(fullPath)} ({fullPath})",
+                    Path = fullPath
+                };
+            }
         }
 
+        static IEnumerable<string> SearchDirectories(bool windows)
+        {
+            var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+            if (windows)
+            {
+                // Unity Hub may have inherited PATH before Vima was installed.
+                try
+                {
+                    path += Path.PathSeparator + Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User);
+                }
+                catch (System.Security.SecurityException) { }
+                catch (PlatformNotSupportedException) { }
+            }
+            foreach (var entry in path.Split(Path.PathSeparator))
+            {
+                var dir = entry.Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(dir))
+                    yield return windows ? Environment.ExpandEnvironmentVariables(dir) : dir;
+            }
+        }
+
+        static string ExistingPath(string directory, string file)
+        {
+            try
+            {
+                var path = Path.Combine(directory, file);
+                return File.Exists(path) ? Path.GetFullPath(path) : null;
+            }
+            catch (ArgumentException) { }
+            catch (NotSupportedException) { }
+            catch (IOException) { }
+            catch (System.Security.SecurityException) { }
+            return null;
+        }
         public string[] PathExtensions()
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
