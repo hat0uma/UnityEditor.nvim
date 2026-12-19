@@ -41,6 +41,7 @@ namespace NeovimEditor
             if (file.StartsWith("neovide", System.StringComparison.OrdinalIgnoreCase)) return "Neovide";
             if (file.StartsWith("nvim-qt", System.StringComparison.OrdinalIgnoreCase)) return "Neovim-Qt";
             if (file.StartsWith("goneovim", System.StringComparison.OrdinalIgnoreCase)) return "Goneovim";
+            if (file.StartsWith("vima", System.StringComparison.OrdinalIgnoreCase)) return "Vima";
             if (file.StartsWith("nvim", System.StringComparison.OrdinalIgnoreCase)) return "Neovim";
             return null;
         }

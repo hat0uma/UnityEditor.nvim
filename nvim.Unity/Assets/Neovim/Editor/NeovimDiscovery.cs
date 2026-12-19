@@ -54,7 +54,7 @@ namespace NeovimEditor
             var comparer = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                 ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var seen = new HashSet<string>(comparer);
-            var executables = new[] { "nvim", "neovide", "nvim-qt", "goneovim" };
+            var executables = new[] { "nvim", "neovide", "nvim-qt", "goneovim", "vima" };
             foreach (var dir in path.Split(Path.PathSeparator))
             {
                 if (string.IsNullOrWhiteSpace(dir)) continue;
