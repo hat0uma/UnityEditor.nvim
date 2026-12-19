@@ -21,7 +21,7 @@ function StreamReader:new(stream, thread)
   obj._thread = thread
   obj._reading = false
   obj._buffer = ""
-  obj.on_reveive = nil --- @type fun()?
+  obj.on_receive = nil --- @type fun()?
   setmetatable(obj, self)
   self.__index = self
   return obj

@@ -2,9 +2,42 @@ local M = {}
 
 M.LOG_FILE_PATH = vim.fs.joinpath(vim.fn.stdpath("log"), "unity-editor.log")
 
+---@class UnityEditor.Config.AutoRefresh
+---@field enabled? boolean Enable auto-refresh. (default: true)
+---@field debounce_ms? integer Debounce time in milliseconds. (default: 300)
+---@field extensions? string[] File extensions that trigger refresh. (default: { "cs", "asmdef", "asmref" })
+
+---@class UnityEditor.Config.AutoRefresh.Normalized
+---@field enabled boolean
+---@field debounce_ms integer
+---@field extensions string[]
+
+---@type UnityEditor.Config.AutoRefresh.Normalized
+local autorefresh_defaults = {
+  enabled = true,
+  debounce_ms = 300,
+  extensions = { "cs", "asmdef", "asmref" },
+}
+
 ---@class UnityEditor.Config
 local defaults = {
+  --- Refresh Unity asset database when saving files.
+  --- `true`/`false`, or a table. see `UnityEditor.Config.AutoRefresh`.
+  ---@type boolean|UnityEditor.Config.AutoRefresh
   autorefresh = true,
+
+  --- Automatically connect to the running Unity Editor when opening a buffer in a Unity project.
+  auto_connect = true,
+
+  --- When a version mismatch of the Unity package is detected on connect,
+  --- update the local install automatically (`true`) or just warn (`false`).
+  auto_update = false,
+
+  --- @class UnityEditor.Config.OpenFile
+  open_file = {
+    --- Focus Neovim when Unity requests to open a file.
+    focus = true,
+  },
 
   --- @class UnityEditor.Config.Log
   log = {
@@ -58,6 +91,33 @@ function M.get(opts)
     M.setup()
   end
   return vim.tbl_deep_extend("force", options, opts or {})
+end
+
+--- Get normalized auto-refresh config.
+--- Accepts both `autorefresh = boolean` and `autorefresh = { ... }`.
+---@return UnityEditor.Config.AutoRefresh.Normalized
+function M.get_autorefresh()
+  local value = M.get().autorefresh
+  local ret = vim.deepcopy(autorefresh_defaults)
+  if type(value) == "boolean" then
+    ret.enabled = value
+  elseif type(value) == "table" then
+    if value.enabled ~= nil then
+      ret.enabled = value.enabled == true
+    end
+    if type(value.debounce_ms) == "number" and value.debounce_ms >= 0 then
+      ret.debounce_ms = math.floor(value.debounce_ms)
+    end
+    if type(value.extensions) == "table" then
+      ret.extensions = {}
+      for _, ext in ipairs(value.extensions) do
+        if type(ext) == "string" then
+          ret.extensions[#ret.extensions + 1] = ext:gsub("^%.", ""):lower()
+        end
+      end
+    end
+  end
+  return ret
 end
 
 return M

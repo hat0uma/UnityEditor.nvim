@@ -1,293 +1,402 @@
-local StreamReader = require("unity-editor.stream_reader")
+local discovery = require("unity-editor.discovery")
 local log = require("unity-editor.log")
 local protocol = require("unity-editor.protocol")
-local util = require("unity-editor.util")
-local is_windows = vim.uv.os_uname().sysname:match("Windows")
 
-local PIPENAME_BASE = is_windows and "\\\\.\\pipe\\UnityEditorIPC" or "/tmp/UnityEditorIPC"
-
-local next_request_id = (function()
-  local id = 0
-  return function()
-    id = id + 1
-    return id
-  end
-end)()
-
---- Print response from Unity Editor
----@param data? UnityEditor.ResponseMessage
----@param err? string
-local print_response = vim.schedule_wrap(function(data, err)
-  if not data then
-    log.error("Failed to request Unity Editor: %s", err or "")
-    return
-  end
-
-  if data.status == protocol.Status.OK then
-    log.info(data.result)
-  else
-    log.warn(data.result)
-  end
-end)
-
---- @class UnityEditor.Client
---- @field _pipe uv.uv_pipe_t?
---- @field _project_dir string
---- @field _requesting boolean
+---@class UnityEditor.Client
+---@field _project_dir string
+---@field _socket? uv.uv_tcp_t
+---@field _retry? uv.uv_timer_t
+---@field _deadline? uv.uv_timer_t
+---@field _refreshing boolean
+---@field _pending_refresh boolean
+---@field _refresh_timer? uv.uv_timer_t
+---@field _pending table<integer,table>
+---@field _state table
 local Client = {}
+Client.__index = Client
 
---- Create new Unity Editor client
----@param project_dir string Unity project directory path
+local function idle()
+  return { connected = false, is_playing = false, is_compiling = false, is_updating = false }
+end
+
+---@param project_dir string
 ---@return UnityEditor.Client
 function Client:new(project_dir)
-  local obj = {}
-
-  obj._project_dir = project_dir
-  obj._pipe = nil ---@type uv.uv_pipe_t?
-  obj._requesting = false
-
-  setmetatable(obj, self)
-  self.__index = self
-  return obj
+  return setmetatable({
+    _project_dir = project_dir,
+    _pending = {},
+    _queue = {},
+    _state = idle(),
+    _id = 0,
+    _attempt = 0,
+    _refreshing = false,
+    _pending_refresh = false,
+  }, self)
 end
 
---- Check if connected to Unity Editor
----@return boolean
+function Client:get_state()
+  return vim.deepcopy(self._state)
+end
+
 function Client:is_connected()
-  if not self._pipe then
-    return false
-  end
-
-  return self._pipe:is_readable() and self._pipe:is_writable()
+  return self._state.connected
 end
 
---- Request to Unity Editor
----@param method string
----@param parameters table|nil
----@param callback? fun(data?: UnityEditor.ResponseMessage, err?: string)
-function Client:request(method, parameters, callback)
-  callback = callback or print_response
+function Client:_emit(event, data)
+  local args = vim.tbl_extend("force", {}, data or {}, { project_dir = self._project_dir })
+  vim.schedule(function()
+    vim.api.nvim_exec_autocmds("User", { pattern = "UnityEditor" .. event, data = args })
+  end)
+end
 
-  if self._requesting then
-    log.warn("Request is already in progress")
+local function close(handle)
+  if handle and not handle:is_closing() then
+    handle:close()
+  end
+end
+
+function Client:_clear_refresh()
+  close(self._refresh_timer)
+  self._refresh_timer = nil
+  self._refreshing = false
+  self._pending_refresh = false
+end
+
+function Client:_flush_refresh()
+  if
+    self._pending_refresh
+    and self:is_connected()
+    and not self._refreshing
+    and not self._state.is_compiling
+    and not self._state.is_updating
+  then
+    self._pending_refresh = false
+    self:request("refresh", {})
+  end
+end
+
+function Client:_finish(id, data, err)
+  local item = self._pending[id]
+  if not item then
     return
   end
-
-  -- Start coroutine
-  local thread = coroutine.create(function()
-    self._requesting = true
-    self:_notify_request_state_changed("started", method)
-    local ok, res_or_err = pcall(self._execute_request, self, method, parameters)
-    self:_notify_request_state_changed("finished", method)
-    self._requesting = false
-    if ok then
-      callback(res_or_err, nil)
-    else
-      callback(nil, res_or_err)
-    end
+  self._pending[id] = nil
+  close(item.timer)
+  if err and item.method == "refresh" and item.refresh_timer == self._refresh_timer then
+    self:_clear_refresh()
+  end
+  self:_emit("RequestFinished", { method = item.method })
+  vim.schedule(function()
+    item.callback(data, err)
   end)
+end
 
-  -- start connection coroutine
-  local ok, err = coroutine.resume(thread)
-  if not ok then
-    log.error("Failed to start connection coroutine: %s", err or "")
+function Client:_reset(err, retry)
+  close(self._socket)
+  close(self._deadline)
+  close(self._retry)
+  self._socket, self._deadline, self._retry = nil, nil, nil
+  self._queue = {}
+  local reconnect = retry and self._attempt < 20 and discovery.is_project_open(self._project_dir)
+  if not reconnect then
+    self:_clear_refresh()
+  end
+  for id, item in pairs(self._pending) do
+    -- A domain reload can close the socket before the refresh acknowledgement arrives.
+    if reconnect and item.method == "refresh" and not item.frame then
+      self:_finish(id, { accepted = true })
+    else
+      self:_finish(id, nil, err)
+    end
+  end
+  if self:is_connected() then
+    self:_emit("Disconnected", { reason = err })
+  end
+  self._state = idle()
+  if reconnect then
+    local delay = math.min(300 * 2 ^ self._attempt, 3000)
+    self._attempt = self._attempt + 1
+    local timer
+    timer = vim.defer_fn(function()
+      if self._retry ~= timer then
+        return
+      end
+      self._retry = nil
+      if discovery.is_project_open(self._project_dir) then
+        self:connect()
+      else
+        self:_clear_refresh()
+      end
+    end, delay)
+    self._retry = timer
   end
 end
 
---------------------------------------
--- private methods
---------------------------------------
-
---- Notify requst state changed
----@param state "started" | "finished"
----@param method string
-function Client:_notify_request_state_changed(state, method)
-  local pattern = state == "started" and "UnityEditorRequestStarted" or "UnityEditorRequestFinished"
-  vim.schedule(function()
-    vim.api.nvim_exec_autocmds("User", {
-      pattern = pattern,
-      data = { project_dir = self._project_dir, method = method },
-    })
-  end)
+function Client:disconnect()
+  self:_reset("Disconnected", false)
+  self._attempt = 0
 end
 
---- @async
---- Connect to Unity Editor
---- If already connected, do nothing.
---- @return boolean, string?
-function Client:_connect_async()
-  local thread = coroutine.running()
+function Client:_write(frame, id)
+  local socket = self._socket
+  local ok, err = socket:write(
+    frame,
+    vim.schedule_wrap(function(reason)
+      if reason and self._socket == socket then
+        self:_reset(reason, true)
+      end
+    end)
+  )
+  if not ok then
+    if id then
+      self:_finish(id, nil, err)
+    end
+    self:_reset(err, true)
+  end
+end
+
+local function report(_, err)
+  if err then
+    log.error("Unity request failed: %s", err)
+  end
+end
+
+---@param method string
+---@param params? table
+---@param callback? fun(data?:any,err?:string)
+---@param opts? {timeout_ms?:integer}
+function Client:request(method, params, callback, opts)
+  if method == "refresh" then
+    if
+      self._refreshing
+      or self._state.is_compiling
+      or self._state.is_updating
+      or self._retry
+      or (self._socket and self._attempt > 0)
+    then
+      self._pending_refresh = true
+      if callback then
+        vim.schedule(function()
+          callback({ accepted = true, coalesced = true }, nil)
+        end)
+      end
+      return
+    end
+    self._refreshing = true
+    local timer
+    timer = vim.defer_fn(function()
+      if self._refresh_timer == timer then
+        self:_clear_refresh()
+      end
+    end, 60000)
+    self._refresh_timer = timer
+  end
+  self._id = self._id + 1
+  local id = self._id
+  local item =
+    { method = method, callback = callback or report, refresh_timer = method == "refresh" and self._refresh_timer }
+  self._pending[id] = item
+  self:_emit("RequestStarted", { method = method })
+  local ok, frame = pcall(protocol.serialize_request, method, params, id)
+  if not ok then
+    return self:_finish(id, nil, tostring(frame))
+  end
+  item.timer = vim.defer_fn(function()
+    self:_finish(id, nil, "Request timeout: " .. method)
+  end, (opts and opts.timeout_ms) or 10000)
   if self:is_connected() then
+    self:_write(frame, id)
+  else
+    item.frame = frame
+    self._queue[#self._queue + 1] = id
+    self:connect()
+  end
+end
+
+function Client:_update(data)
+  for _, key in ipairs({ "is_playing", "is_compiling", "is_updating" }) do
+    if type(data[key]) == "boolean" then
+      self._state[key] = data[key]
+    end
+  end
+end
+
+function Client:_notify(method, data)
+  if type(data) ~= "table" then
+    return
+  end
+  if method == "open_file" then
+    if type(data.file) ~= "string" or data.file == "" or data.file:find("[%z\r\n]") then
+      return
+    end
+    vim.schedule(function()
+      local ok, err = pcall(vim.cmd.edit, vim.fn.fnameescape(data.file))
+      if not ok then
+        return log.warn("Cannot open Unity file: %s", err)
+      end
+      pcall(
+        vim.api.nvim_win_set_cursor,
+        0,
+        { math.max(1, tonumber(data.line) or 1), math.max(0, (tonumber(data.column) or 1) - 1) }
+      )
+      self:_emit("FileOpened", data)
+    end)
+  elseif method == "state_changed" then
+    self:_update(data)
+    self:_emit("StateChanged", data)
+    self:_flush_refresh()
+  elseif method == "refresh_completed" then
+    local pending = self._pending_refresh
+    self:_clear_refresh()
+    if pending then
+      return self:request("refresh", {})
+    end
+    local write = data.ok and log.info or log.warn
+    write("Unity refresh completed (%s errors, %s warnings)", data.error_count or 0, data.warning_count or 0)
+    self:_emit("RefreshCompleted", data)
+  elseif method == "sln_generated" then
+    log.info("Unity solution generation completed (ok=%s)", tostring(data.ok))
+    self:_emit("SlnGenerated", data)
+  end
+end
+
+function Client:_receive(msg)
+  if msg.type == "notification" and self:is_connected() then
+    return self:_notify(msg.method, msg.data)
+  end
+  if msg.type ~= "response" then
+    return
+  end
+  local err
+  if not msg.ok then
+    err = type(msg.error_message) == "string" and msg.error_message or "Unity RPC error " .. tostring(msg.error_code)
+  end
+  if self:is_connected() then
+    if err then
+      return self:_finish(msg.id, nil, err)
+    end
+    return self:_finish(msg.id, msg.data)
+  end
+  if msg.id ~= self._hello then
+    return
+  end
+  if err or type(msg.data) ~= "table" then
+    err = err or "Invalid Unity hello"
+    self:_reset(err, false)
+    log.warn("Unity handshake failed: %s", err)
+    return
+  end
+  close(self._deadline)
+  self._deadline = nil
+  self._attempt = 0
+  local state = msg.data.state or msg.data
+  if type(state) ~= "table" then
+    return self:_reset("Invalid Unity state", false)
+  end
+  self:_update(state)
+  self._state.connected = true
+  self._state.unity_version = msg.data.unity_version or state.unity_version
+  self._state.package_version = msg.data.package_version or state.package_version or self._version
+  self:_emit("Connected", self:get_state())
+  local queue = self._queue
+  self._queue = {}
+  for _, id in ipairs(queue) do
+    local item = self._pending[id]
+    if item then
+      self:_write(item.frame, id)
+      item.frame = nil
+    end
+  end
+  self:_flush_refresh()
+  local version = self._state.package_version
+  if version and version ~= protocol.PACKAGE_VERSION then
+    if require("unity-editor.config").get().auto_update then
+      local installer = require("unity-editor.installer")
+      local mode, installed = installer.detect_install_mode(self._project_dir)
+      if mode == "local" and installed ~= protocol.PACKAGE_VERSION then
+        installer.install({ project_dir = self._project_dir, force = true })
+        return
+      end
+    end
+    log.warn("Unity package %s differs from expected %s", version, protocol.PACKAGE_VERSION)
+  end
+end
+
+---All socket callbacks run on the main loop and ignore obsolete connections.
+---@return boolean, string?
+function Client:connect()
+  if self._socket then
     return true
   end
-
-  -- Load EditorInstance.json for decide pipename
-  local ok, editor_instance = pcall(util.load_editor_instance_json, self._project_dir)
-  if not ok and type(editor_instance) == "string" then
-    return false, editor_instance
+  close(self._retry)
+  self._retry = nil
+  local info, err = discovery.load_server_info(self._project_dir)
+  if not info then
+    self:_reset(err, true)
+    return false, err
   end
-
-  -- Close old pipe
-  if self._pipe then
-    self:_close()
+  local socket, reason = vim.uv.new_tcp()
+  if not socket then
+    self:_reset(reason, true)
+    return false, reason
   end
-
-  -- Create pipe
-  local pipename = self:_pipename(editor_instance)
-  local pipe, pipe_err = vim.uv.new_pipe(false)
-  if not pipe then
-    return false, pipe_err
-  end
-
-  -- Connect to Unity Editor
-  log.debug("Connecting to Unity Editor: %s", pipename)
-  self._pipe = pipe
-
-  local timer = assert(vim.uv.new_timer())
-  local is_resolved = false
-  timer:start(2000, 0, function()
-    if is_resolved then
+  self._socket = socket
+  self._version = info.package_version
+  self._id = self._id + 1
+  self._hello = self._id
+  self._deadline = vim.defer_fn(function()
+    if self._socket == socket and not self:is_connected() then
+      self:_reset("Unity handshake timeout", true)
+    end
+  end, 3000)
+  local decoder = protocol.FrameDecoder.new()
+  local function read(read_err, chunk)
+    if self._socket ~= socket then
       return
     end
-    is_resolved = true
-
-    timer:close()
-    if not self._pipe:is_closing() then
-      self._pipe:close()
+    if not chunk or read_err then
+      return self:_reset(read_err or "Unity connection closed", true)
     end
-    coroutine.resume(thread, "ETIMEDOUT")
-  end)
-
-  self._pipe:connect(pipename, function(err)
-    if is_resolved then
-      return
+    local messages, decode_err = decoder:push(chunk)
+    if not messages then
+      return self:_reset(decode_err, true)
     end
-    is_resolved = true
-
-    timer:stop()
-    timer:close()
-    coroutine.resume(thread, err)
-  end)
-
-  -- Wait for connect
-  local conn_err = coroutine.yield()
-  if conn_err then
-    return false, conn_err
+    for _, msg in ipairs(messages) do
+      if self._socket ~= socket then
+        return
+      end
+      self:_receive(msg)
+    end
   end
-
-  log.debug("Connected to Unity Editor")
+  local started, connect_err = socket:connect(
+    "127.0.0.1",
+    info.port,
+    vim.schedule_wrap(function(failure)
+      if self._socket ~= socket then
+        return
+      end
+      if failure then
+        return self:_reset(failure, true)
+      end
+      local reading, read_err = socket:read_start(vim.schedule_wrap(read))
+      if not reading then
+        return self:_reset(read_err, true)
+      end
+      local open_file_cfg = require("unity-editor.config").get().open_file
+      self:_write(protocol.serialize_request("hello", {
+        protocol_version = protocol.PROTOCOL_VERSION,
+        token = info.token,
+        client_pid = vim.uv.os_getpid(),
+        servername = vim.v.servername,
+        no_focus = (type(open_file_cfg) == "table" and open_file_cfg.focus == false) or nil,
+      }, self._hello))
+    end)
+  )
+  if not started then
+    self:_reset(connect_err, true)
+    return false, connect_err
+  end
   return true
-end
-
---- Close connection to Unity Editor
-function Client:_close()
-  pcall(self._pipe.close, self._pipe)
-end
-
---- Get pipename for Unity Editor
----@param editor_instance UnityEditor.EditorInstance
----@return string
-function Client:_pipename(editor_instance)
-  return string.format("%s-%d", PIPENAME_BASE, editor_instance.process_id)
-end
-
----@async
---- Execute request
----@param method string
----@param parameters table|nil
----@return UnityEditor.ResponseMessage? response
-function Client:_execute_request(method, parameters)
-  local opts = { write_max_retries = 10, read_max_retries = 10, retry_interval_ms = 500, readline_timeout_ms = 500 }
-
-  -- Serialize request
-  local request_id = next_request_id()
-  local message = protocol.serialize_request(method, parameters, request_id)
-
-  -- Connect to Unity Editor
-  local ok, err
-  ok, err = self:_connect_async()
-  if not ok then
-    error(string.format("Failed to connect to Unity Editor: %s", err or ""))
-  end
-
-  -- Send request
-  ok = util.run_with_retry("Write", opts.write_max_retries, opts.retry_interval_ms, function() ---@async
-    local _, wr_err = self._pipe:write(message)
-    if wr_err then
-      self:_close()
-      self:_connect_async()
-    end
-    return wr_err
-  end)
-
-  if not ok then
-    self:_close()
-    error("Write Max Retries Exceeded")
-  end
-
-  -- Read response
-  local response ---@type UnityEditor.ResponseMessage?
-  util.run_with_retry("Read", opts.read_max_retries, opts.retry_interval_ms, function() ---@async
-    local read_err
-    response, read_err = self:_read_response(request_id, opts.readline_timeout_ms)
-    return read_err
-  end)
-
-  if not response then
-    self:_close()
-    error("Read Max Retries Exceeded")
-  end
-
-  return response
-end
-
---- @async
---- Read response from Unity Editor
----@param request_id integer
----@param timeout_ms integer
----@return UnityEditor.ResponseMessage? response, string? err
-function Client:_read_response(request_id, timeout_ms)
-  local thread = coroutine.running()
-  local reader = StreamReader:new(self._pipe, thread)
-
-  -- Read header (8 bytes)
-  local header, header_err = reader:read_async(protocol.HEADER_SIZE, timeout_ms)
-  if not header then
-    if header_err ~= "timeout" then
-      self:_close()
-      self:_connect_async()
-    end
-    return nil, header_err
-  end
-
-  -- Parse header
-  local payload_length, parse_err = protocol.deserialize_header(header)
-  if not payload_length then
-    return nil, parse_err
-  end
-
-  -- Read payload
-  local payload, payload_err = reader:read_async(payload_length, timeout_ms)
-  if not payload then
-    if payload_err ~= "timeout" then
-      self:_close()
-      self:_connect_async()
-    end
-    return nil, payload_err
-  end
-
-  -- Decode response
-  local ok, response = pcall(protocol.deserialize_response, payload)
-  if not ok then
-    return nil, string.format("Failed to decode response: %s(%s)", response, payload or "")
-  end
-
-  -- Validate response id
-  if response.id ~= request_id then
-    return nil, string.format("Id mismatch: expected %d, got %d", request_id, response.id)
-  end
-
-  return response, nil
 end
 
 return Client

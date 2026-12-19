@@ -234,9 +234,8 @@ end
 function NotifyHandler:write(record)
   local function _write()
     local log = self._formatter:format(record)
-    self._last_notification = vim.notify(log, record.level, {
+    vim.notify(log, record.level, {
       title = self._options.title,
-      replace = self._last_notification,
     })
   end
   if vim.in_fast_event() then

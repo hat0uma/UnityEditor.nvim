@@ -26,15 +26,24 @@ namespace NeovimEditor
         /// <summary>
         /// Check if the given path is a Neovim installation.
         /// </summary>
-        public static bool IsNeovimInstallation(string path)
+        public static bool IsNeovimInstallation(string path) => InstallationName(path) != null;
+
+        public static bool IsGuiNeovimInstallation(string path)
         {
-            if (string.IsNullOrEmpty(path))
-            {
-                return false;
-            }
-            var fileInfo = new FileInfo(path);
-            var filename = fileInfo.Name.ToLower();
-            return filename.StartsWith("nvim");
+            var name = InstallationName(path);
+            return name != null && name != "Neovim";
+        }
+
+        internal static string InstallationName(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            var file = Path.GetFileNameWithoutExtension(path);
+            if (file.StartsWith("neovide", System.StringComparison.OrdinalIgnoreCase)) return "Neovide";
+            if (file.StartsWith("nvim-qt", System.StringComparison.OrdinalIgnoreCase)) return "Neovim-Qt";
+            if (file.StartsWith("goneovim", System.StringComparison.OrdinalIgnoreCase)) return "Goneovim";
+            if (file.StartsWith("vima", System.StringComparison.OrdinalIgnoreCase)) return "Vima";
+            if (file.StartsWith("nvim", System.StringComparison.OrdinalIgnoreCase)) return "Neovim";
+            return null;
         }
 
         /// <summary>
@@ -83,6 +92,10 @@ namespace NeovimEditor
             {
                 NeovimScriptEditorPrefs.Terminal = terminal;
             }
+
+            var enabled = NeovimScriptEditorPrefs.EnableServerForOtherEditors;
+            if (EditorGUILayout.Toggle("Run Neovim server with other editors", enabled) != enabled)
+                NeovimScriptEditorPrefs.EnableServerForOtherEditors = !enabled;
 
             // Solution generation settings
             EditorGUILayout.LabelField("Generate .csproj files for:");
@@ -153,25 +166,13 @@ namespace NeovimEditor
                 return false;
             }
 
-            if (line == -1)
-            {
-                line = 1;
-            }
-            if (column == -1)
-            {
-                column = 1;
-            }
+            filePath = Path.GetFullPath(filePath);
+            line = Mathf.Max(1, line);
+            column = Mathf.Max(1, column);
+            if (NeovimIntegration.TryOpenFileInConnectedClient(filePath, line, column))
+                return true;
 
-            // open file in existing neovim server or open new neovim window.
-            var neovimServer = NeovimCommand.GetExistNeovimServer();
-            if (string.IsNullOrEmpty(neovimServer))
-            {
-                NeovimCommand.OpenNewInstance(filePath, line, column);
-            }
-            else
-            {
-                NeovimCommand.OpenInExistInstance(filePath, line, column, neovimServer);
-            }
+            NeovimCommand.OpenNewInstance(filePath, line, column);
             return true;
         }
 
@@ -200,11 +201,12 @@ namespace NeovimEditor
         {
             // This method is used to get editor information from the file selected by the user from Preferences/External -> Browse.
             // If the selected editor is neovim, return the installation information.
-            if (IsNeovimInstallation(editorPath))
+            var name = InstallationName(editorPath);
+            if (name != null)
             {
                 installation = new CodeEditor.Installation
                 {
-                    Name = "Neovim",
+                    Name = name,
                     Path = editorPath
                 };
                 return true;

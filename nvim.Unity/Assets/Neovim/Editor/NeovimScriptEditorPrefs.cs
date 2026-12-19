@@ -8,7 +8,7 @@ namespace NeovimEditor
         {
             private const string Format = "com.hat0uma.ide.neovim.{0}";
             public static string Terminal = string.Format(Format, "Terminal");
-            public static string ServerName = string.Format(Format, "ServerName");
+            public static string EnableServerForOtherEditors = string.Format(Format, "EnableServerForOtherEditors");
         }
 
         /// <summary>
@@ -20,14 +20,10 @@ namespace NeovimEditor
             set => EditorPrefs.SetString(Key.Terminal, value);
         }
 
-        /// <summary>
-        /// Server name for opening the file in the existing Neovim window.
-        /// </summary>
-        public static string ServerName
+        public static bool EnableServerForOtherEditors
         {
-            get => EditorPrefs.GetString(Key.ServerName, "");
-            set => EditorPrefs.SetString(Key.ServerName, value);
+            get => EditorPrefs.GetBool(Key.EnableServerForOtherEditors, true);
+            set => EditorPrefs.SetBool(Key.EnableServerForOtherEditors, value);
         }
     }
 }
-
